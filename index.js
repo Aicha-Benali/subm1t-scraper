@@ -12,7 +12,7 @@
 
 const fetch = require("node-fetch");
 const { createClient } = require("@supabase/supabase-js");
-const { isValid, normalizeTitle } = require("./lib/validate");
+const { filterValid, normalizeTitle, todayISO } = require("./lib/validate");
 const {
   scrapeSubmittable,
   scrapeGrantsArt,
@@ -91,8 +91,13 @@ async function run() {
   }
 
   // --- Shared validation gate — applies to every result regardless of source ---
+  // Most individual source scrapers already ran filterValid() on their own output, so
+  // this mainly catches Tier 3 (AI discovery), which doesn't pre-filter itself, but it's
+  // safe/idempotent to run over everything: anything already valid just passes straight
+  // through, logged once, here, if it happens to have slipped past expiry since being
+  // scraped earlier in this same run.
   console.log(`[SUBM1T] ${allResults.length} raw results before validation`);
-  const valid = allResults.filter(isValid);
+  const valid = filterValid(allResults);
   console.log(`[SUBM1T] ${valid.length} pass validation (fee-free, deep link, future deadline)`);
 
   // --- Dedup across all sources by title ---
@@ -158,7 +163,7 @@ async function run() {
   if (delError) console.warn("[SUBM1T] Cleanup delete error:", delError.message);
 
   // --- Prune expired deadlines (moved here from scraper.js v2 so it always runs) ---
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayISO();
   const { data: prunedRows, error: pruneError } = await supabase
     .from("opportunities")
     .delete()
