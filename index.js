@@ -1,18 +1,22 @@
 // index.js — SUBM1T. scraper entry point.
 //
-// This is now the ONE script the workflow runs (previously the workflow ran
-// scraper.js, a hardcoded static list, while this file — with the real scraping
-// logic — was never actually invoked). Pipeline:
+// Pipeline:
 //   Tier 1: structured listing sources + re-checked single program pages
+//   Tier 2: RSS/Atom feed ingestion (arts councils, university art depts — see
+//           lib/sources.js's RSS_FEEDS, which ships empty until you add feed URLs)
 //   Tier 3: AI web-search discovery (only if ANTHROPIC_API_KEY is set)
-//   -> shared isValid() gate (fee-free, deep link, future deadline) on EVERYTHING
-//   -> dedup by title
+//   -> shared filterValid() gate (fee-free, deep link, future deadline) on EVERYTHING,
+//      with per-item "Skipping expired call" logging
+//   -> dedup by title (within this run)
+//   -> dead-link check (HEAD request, drops 404/410/timeout) on the survivors only
+//   -> normalized dedup_key attached to every row
 //   -> junk cleanup + expired prune
-//   -> batched upsert
+//   -> batched upsert keyed on dedup_key (NOT ignoreDuplicates — see note below)
 
 const fetch = require("node-fetch");
 const { createClient } = require("@supabase/supabase-js");
 const { filterValid, normalizeTitle, todayISO } = require("./lib/validate");
+const { filterDeadLinks } = require("./lib/linkcheck");
 const {
   scrapeSubmittable,
   scrapeGrantsArt,
@@ -24,6 +28,7 @@ const {
   scrapeArtconnect,
   scrapeTransArtists,
   scrapeSinglePage,
+  scrapeAllRssFeeds,
   SINGLE_PROGRAM_PAGES,
 } = require("./lib/sources");
 const { discoverViaAI, pickWeeklyQueries } = require("./lib/discover");
@@ -63,17 +68,25 @@ async function run() {
   for (const config of SINGLE_PROGRAM_PAGES) {
     const results = await scrapeSinglePage(fetch, config);
     if (results.length > 0) {
-      console.log(`  [${config.source}] still open, deadline ${results[0].deadline}`);
+      console.log(`  [${config.source}] still open, deadline ${results[0].deadline ?? "rolling/unknown"}`);
       allResults.push(...results);
     }
     await new Promise((r) => setTimeout(r, 400)); // polite delay
   }
 
+  // --- Tier 2: RSS/Atom feed ingestion ---
+  // RSS_FEEDS ships empty (see lib/sources.js) until feed URLs are added by hand, so
+  // this is a safe no-op until then rather than something that needs its own gate here.
+  console.log("[SUBM1T] Tier 2: RSS/Atom feed ingestion...");
+  const rssResults = await scrapeAllRssFeeds(fetch);
+  console.log(`  [rss] ${rssResults.length} opportunities from configured feeds`);
+  allResults.push(...rssResults);
+
   // --- Tier 3: AI-assisted web search discovery ---
   if (process.env.ANTHROPIC_API_KEY) {
     console.log("[SUBM1T] Tier 3: AI-assisted discovery...");
     try {
-      // 8 queries/week, rotating through the ~36-query pool over about 4-5 weeks.
+      // 8 queries/week, rotating through the larger query pool over several weeks.
       // Bump the first argument if you want broader coverage per run (costs more API calls).
       const queries = pickWeeklyQueries(8);
       console.log(`  [discover] this week's queries: ${queries.join(" | ")}`);
@@ -100,7 +113,7 @@ async function run() {
   const valid = filterValid(allResults);
   console.log(`[SUBM1T] ${valid.length} pass validation (fee-free, deep link, future deadline)`);
 
-  // --- Dedup across all sources by title ---
+  // --- Dedup across all sources by title (within THIS run only) ---
   const seen = new Set();
   const clean = valid.filter((o) => {
     const key = o.title.toLowerCase().slice(0, 80);
@@ -108,35 +121,59 @@ async function run() {
     seen.add(key);
     return true;
   });
-  console.log(`[SUBM1T] ${clean.length} unique opportunities after dedup`);
+  console.log(`[SUBM1T] ${clean.length} unique opportunities after within-run dedup`);
 
   if (clean.length === 0) {
     console.log("[SUBM1T] Nothing to write. Done.");
     return;
   }
 
-  // --- Cross-run duplicate check ---
-  // The within-run dedup above only catches duplicates found in the SAME run. Without this
-  // step, the same opportunity found today by one source and again next week by a different
-  // source (e.g. a program-page re-check vs. an AI-discovery hit) would insert as a second row,
-  // since the upsert's conflict target can't help until we know what's already in the table.
-  const { data: existingRows, error: existingErr } = await supabase
-    .from("opportunities")
-    .select("title")
-    .limit(2000);
+  // --- Dead-link check ---
+  // Runs here, on the already-deduped survivors only, so we never pay for checking a
+  // link twice just because two sources happened to find the same opportunity.
+  console.log(`[SUBM1T] Checking ${clean.length} links for reachability (HEAD, 404/410/timeout = drop)...`);
+  const alive = await filterDeadLinks(fetch, clean);
+  console.log(`[SUBM1T] ${alive.length} links confirmed reachable (${clean.length - alive.length} discarded as broken)`);
 
-  if (existingErr) {
-    console.warn("[SUBM1T] Could not fetch existing titles, skipping cross-run dedup:", existingErr.message);
-  }
-
-  const existingNormalized = new Set((existingRows || []).map((r) => normalizeTitle(r.title)));
-  const toWrite = clean.filter((o) => !existingNormalized.has(normalizeTitle(o.title)));
-  console.log(`[SUBM1T] ${toWrite.length} genuinely new after cross-run dedup (${clean.length - toWrite.length} already in DB)`);
-
-  if (toWrite.length === 0) {
-    console.log("[SUBM1T] Nothing new to write. Done.");
+  if (alive.length === 0) {
+    console.log("[SUBM1T] Nothing to write after link check. Done.");
     return;
   }
+
+  // --- Attach a normalized dedup key to every surviving row ---
+  // Exact `title` text can vary slightly between sources/runs for the SAME real-world
+  // opportunity (casing, trailing punctuation, whitespace), which is exactly why
+  // normalizeTitle() exists. Supabase's upsert conflict resolution needs an actual
+  // persisted, uniquely-constrained COLUMN to match on, though — it can't dedupe
+  // against a value only computed in application code. So every row gets a
+  // `dedup_key = normalizeTitle(title)` here, and the `opportunities` table needs a
+  // UNIQUE constraint on that column (one-time migration below) for the upsert's
+  // onConflict: "dedup_key" to actually catch cross-run/cross-source repeats.
+  //
+  // This also fixes a real bug in the old pipeline: it used to fetch all existing
+  // titles and filter them OUT of the write batch entirely before ever upserting —
+  // which meant Tier 1b's whole reason for existing (re-scanning a known program's
+  // page for a freshly-updated deadline) was pointless after the FIRST successful
+  // insert, since any already-known row got discarded pre-upsert and its new deadline
+  // never reached the database. Now every valid row is upserted every run, with
+  // `ignoreDuplicates` left at its default (false) so a conflicting dedup_key UPDATES
+  // the existing row's deadline/requirements/link instead of being silently skipped.
+  const withKeys = alive.map((o) => ({ ...o, dedup_key: normalizeTitle(o.title) }));
+
+  // --- Informational only: roughly how many are brand new vs. likely refreshes ---
+  // This does NOT filter anything — it's purely for the run log, since the actual
+  // dedup/update logic now happens at the database level via onConflict below.
+  const { data: existingRows, error: existingErr } = await supabase
+    .from("opportunities")
+    .select("dedup_key")
+    .limit(5000);
+
+  if (existingErr) {
+    console.warn("[SUBM1T] Could not fetch existing dedup keys (informational count only):", existingErr.message);
+  }
+  const existingKeys = new Set((existingRows || []).map((r) => r.dedup_key).filter(Boolean));
+  const newCount = withKeys.filter((o) => !existingKeys.has(o.dedup_key)).length;
+  console.log(`[SUBM1T] ${newCount} look brand new, ${withKeys.length - newCount} look like refreshes of existing rows`);
 
   // --- Wipe old junk rows that slipped in from previous runs ---
   const { error: delError } = await supabase
@@ -162,7 +199,7 @@ async function run() {
     );
   if (delError) console.warn("[SUBM1T] Cleanup delete error:", delError.message);
 
-  // --- Prune expired deadlines (moved here from scraper.js v2 so it always runs) ---
+  // --- Prune expired deadlines (always runs, independent of what this scrape found) ---
   const today = todayISO();
   const { data: prunedRows, error: pruneError } = await supabase
     .from("opportunities")
@@ -174,25 +211,30 @@ async function run() {
   else console.log(`[SUBM1T] Pruned ${(prunedRows || []).length} expired rows`);
 
   // --- Upsert in batches of 50 ---
-  // NOTE: conflict target is `title` ALONE now (not title+source) — the same opportunity
-  // found by two different sources should collide and skip, not create a second row.
-  // Requires a unique constraint on `title` in the `opportunities` table:
-  //   ALTER TABLE opportunities ADD CONSTRAINT opportunities_title_key UNIQUE (title);
-  // (see the SQL cleanup steps for removing any pre-existing duplicate titles first)
-  let inserted = 0;
-  for (let i = 0; i < toWrite.length; i += 50) {
-    const batch = toWrite.slice(i, i + 50);
-    const { error } = await supabase
-      .from("opportunities")
-      .upsert(batch, { onConflict: "title", ignoreDuplicates: true });
+  // Conflict target is `dedup_key` (see the comment above it). REQUIRES a one-time
+  // migration in the Supabase SQL editor:
+  //   ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS dedup_key text;
+  //   UPDATE opportunities SET dedup_key = btrim(regexp_replace(regexp_replace(
+  //     lower(title), '[^\w\s]', '', 'g'), '\s+', ' ', 'g'));
+  //   ALTER TABLE opportunities ALTER COLUMN dedup_key SET NOT NULL;
+  //   ALTER TABLE opportunities ADD CONSTRAINT opportunities_dedup_key_key UNIQUE (dedup_key);
+  //   -- drop the old title-only constraint if a previous pass already added one:
+  //   ALTER TABLE opportunities DROP CONSTRAINT IF EXISTS opportunities_title_key;
+  // ignoreDuplicates is intentionally left at its default (false/omitted) — we WANT a
+  // conflicting row's other fields (deadline, requirements, link) overwritten with
+  // whatever was just freshly scraped, not silently skipped.
+  let written = 0;
+  for (let i = 0; i < withKeys.length; i += 50) {
+    const batch = withKeys.slice(i, i + 50);
+    const { error } = await supabase.from("opportunities").upsert(batch, { onConflict: "dedup_key" });
     if (error) {
       console.warn(`[SUBM1T] Upsert error (batch ${Math.floor(i / 50) + 1}):`, error.message);
     } else {
-      inserted += batch.length;
+      written += batch.length;
     }
   }
 
-  console.log(`[SUBM1T] Done. ${inserted} rows written.`);
+  console.log(`[SUBM1T] Done. ${written} rows written (inserted or refreshed).`);
 }
 
 run().catch((err) => {
