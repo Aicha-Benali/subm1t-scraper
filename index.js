@@ -1,22 +1,39 @@
 // index.js — SUBM1T. scraper entry point.
 //
 // Pipeline:
+//   -> DB cleanup FIRST (prune anything already expired, America/Chicago date)
 //   Tier 1: structured listing sources + re-checked single program pages
 //   Tier 2: RSS/Atom feed ingestion (arts councils, university art depts — see
 //           lib/sources.js's RSS_FEEDS, which ships empty until you add feed URLs)
 //   Tier 3: AI web-search discovery (only if ANTHROPIC_API_KEY is set)
-//   -> shared filterValid() gate (fee-free, deep link, future deadline) on EVERYTHING,
-//      with per-item "Skipping expired call" logging
+//   -> shared filterValid() gate (fee-free, deep link, future deadline, UTC-based) on
+//      EVERYTHING, with per-item "Skipping expired call" logging
 //   -> dedup by title (within this run)
-//   -> dead-link check (HEAD request, drops 404/410/timeout) on the survivors only
+//   -> dead-link + closed-call-language check on the survivors only
 //   -> normalized dedup_key attached to every row
-//   -> junk cleanup + expired prune
+//   -> strict pre-insert deadline re-check (America/Chicago date — see note below)
+//   -> junk cleanup
 //   -> batched upsert keyed on dedup_key (NOT ignoreDuplicates — see note below)
 
 const fetch = require("node-fetch");
 const { createClient } = require("@supabase/supabase-js");
-const { filterValid, normalizeTitle, todayISO } = require("./lib/validate");
+const {
+  filterValid,
+  normalizeTitle,
+  todayISO,
+  isFuzzyDuplicateTitle,
+  normalizeUrlForDedup,
+} = require("./lib/validate");
 const { filterDeadLinks } = require("./lib/linkcheck");
+
+// This project's actual audience/operator is US Central time, so the two
+// places below that need to pick a concrete "today" for a final, strict
+// expiry comparison use America/Chicago specifically rather than UTC. This is
+// intentionally a SEPARATE, redundant check from filterValid()'s UTC-based one
+// earlier in the pipeline — it's the last gate before anything touches the
+// database, using the timezone this product actually operates in. todayISO()
+// in lib/validate.js defaults to UTC for every other caller (unchanged).
+const OPERATING_TIMEZONE = "America/Chicago";
 const {
   scrapeSubmittable,
   scrapeGrantsArt,
@@ -29,6 +46,10 @@ const {
   scrapeTransArtists,
   scrapeSinglePage,
   scrapeAllRssFeeds,
+  scrapeNYFAClassifieds,
+  scrapeArtRabbit,
+  scrapeCallForCurators,
+  scrapeTexasCommissionOnTheArts,
   SINGLE_PROGRAM_PAGES,
 } = require("./lib/sources");
 const { discoverViaAI, pickWeeklyQueries } = require("./lib/discover");
@@ -37,6 +58,29 @@ const supabase = createClient(process.env.SB_URL, process.env.SB_SERVICE_KEY);
 
 async function run() {
   console.log(`[SUBM1T] Starting scrape — ${new Date().toISOString()}`);
+
+  // --- Database cleanup, FIRST thing every run (per spec) ---
+  // Removes any row already in the table whose deadline is non-null and strictly
+  // before today, using the America/Chicago date (see OPERATING_TIMEZONE above).
+  // Running this before scraping even starts (rather than at the end, as a previous
+  // version of this file did) means a stale row never has a chance to show up in the
+  // live feed for however long today's scrape takes to run, and keeps "cleanup" as
+  // one clearly-named, single-purpose step instead of being folded into the
+  // post-scrape write logic.
+  const startOfRunToday = todayISO(OPERATING_TIMEZONE);
+  const { data: prunedRows, error: pruneError } = await supabase
+    .from("opportunities")
+    .delete()
+    .not("deadline", "is", null)
+    .lt("deadline", startOfRunToday)
+    .select("id");
+  if (pruneError) {
+    console.warn("[SUBM1T] Start-of-run prune error:", pruneError.message);
+  } else {
+    console.log(
+      `[SUBM1T] Start-of-run cleanup: pruned ${(prunedRows || []).length} already-expired row(s) (< ${startOfRunToday} America/Chicago)`
+    );
+  }
 
   const allResults = [];
 
@@ -52,6 +96,10 @@ async function run() {
     scrapeEFlux(fetch),
     scrapeArtconnect(fetch),
     scrapeTransArtists(fetch),
+    scrapeNYFAClassifieds(fetch),
+    scrapeArtRabbit(fetch),
+    scrapeCallForCurators(fetch),
+    scrapeTexasCommissionOnTheArts(fetch),
   ]);
 
   structured.forEach((result, i) => {
@@ -113,15 +161,44 @@ async function run() {
   const valid = filterValid(allResults);
   console.log(`[SUBM1T] ${valid.length} pass validation (fee-free, deep link, future deadline)`);
 
-  // --- Dedup across all sources by title (within THIS run only) ---
-  const seen = new Set();
-  const clean = valid.filter((o) => {
+  // --- Dedup across all sources (within THIS run only) ---
+  // Three passes, cheapest/most-confident first:
+  //   1. Exact (truncated, lowercased) title match — the original, strict check.
+  //   2. Normalized URL match — catches the SAME application link found twice under
+  //      two slightly different titles (increasingly likely now that Task 3 adds
+  //      several overlapping directory sources).
+  //   3. Fuzzy title match (token-overlap similarity) — catches the same real-world
+  //      opportunity worded differently by two different sources (e.g. "MacDowell
+  //      Residency 2026" vs. "MacDowell Artist Residency"), which neither of the
+  //      above would catch. Conservative on purpose (see isFuzzyDuplicateTitle's own
+  //      comment in validate.js) and logged explicitly since it's a judgment call,
+  //      not an exact match.
+  const seenTitles = new Set();
+  const exactDeduped = valid.filter((o) => {
     const key = o.title.toLowerCase().slice(0, 80);
-    if (seen.has(key)) return false;
-    seen.add(key);
+    if (seenTitles.has(key)) return false;
+    seenTitles.add(key);
     return true;
   });
-  console.log(`[SUBM1T] ${clean.length} unique opportunities after within-run dedup`);
+
+  const seenUrls = new Set();
+  const urlDeduped = exactDeduped.filter((o) => {
+    const urlKey = normalizeUrlForDedup(o.link);
+    if (seenUrls.has(urlKey)) return false;
+    seenUrls.add(urlKey);
+    return true;
+  });
+
+  const clean = [];
+  for (const candidate of urlDeduped) {
+    const fuzzyMatch = clean.find((kept) => isFuzzyDuplicateTitle(candidate.title, kept.title));
+    if (fuzzyMatch) {
+      console.log(`[DEDUP] Fuzzy-matched duplicate dropped: "${candidate.title}" ~ "${fuzzyMatch.title}"`);
+      continue;
+    }
+    clean.push(candidate);
+  }
+  console.log(`[SUBM1T] ${clean.length} unique opportunities after within-run dedup (title + URL + fuzzy title)`);
 
   if (clean.length === 0) {
     console.log("[SUBM1T] Nothing to write. Done.");
@@ -175,6 +252,32 @@ async function run() {
   const newCount = withKeys.filter((o) => !existingKeys.has(o.dedup_key)).length;
   console.log(`[SUBM1T] ${newCount} look brand new, ${withKeys.length - newCount} look like refreshes of existing rows`);
 
+  // --- Strict pre-insert deadline re-check (America/Chicago date) ---
+  // Deliberately redundant with filterValid()'s earlier, UTC-based isFutureDate()
+  // check — this is the very last checkpoint before anything reaches the database,
+  // re-run against the America/Chicago date specifically per spec, so a date that
+  // crossed the line between the start of this run and now (or via whatever
+  // timezone-math edge case) still gets caught right before the write.
+  const insertTimeToday = todayISO(OPERATING_TIMEZONE);
+  const readyToWrite = withKeys.filter((o) => {
+    if (!o.deadline) return true; // rolling/unknown deadlines always pass
+    const stillValid = o.deadline >= insertTimeToday;
+    if (!stillValid) {
+      console.log(
+        `[SUBM1T] Skipping expired call: ${o.title} - Deadline: ${o.deadline} (strict pre-insert check, America/Chicago date ${insertTimeToday})`
+      );
+    }
+    return stillValid;
+  });
+  if (readyToWrite.length < withKeys.length) {
+    console.log(`[SUBM1T] ${withKeys.length - readyToWrite.length} row(s) dropped at the strict pre-insert check`);
+  }
+
+  if (readyToWrite.length === 0) {
+    console.log("[SUBM1T] Nothing left to write after the strict pre-insert check. Done.");
+    return;
+  }
+
   // --- Wipe old junk rows that slipped in from previous runs ---
   const { error: delError } = await supabase
     .from("opportunities")
@@ -199,16 +302,8 @@ async function run() {
     );
   if (delError) console.warn("[SUBM1T] Cleanup delete error:", delError.message);
 
-  // --- Prune expired deadlines (always runs, independent of what this scrape found) ---
-  const today = todayISO();
-  const { data: prunedRows, error: pruneError } = await supabase
-    .from("opportunities")
-    .delete()
-    .lt("deadline", today)
-    .not("deadline", "is", null)
-    .select("id");
-  if (pruneError) console.warn("[SUBM1T] Prune error:", pruneError.message);
-  else console.log(`[SUBM1T] Pruned ${(prunedRows || []).length} expired rows`);
+  // (Expired-row pruning now runs at the very START of run() instead of here — see
+  // the top of this function — so stale rows don't linger for the duration of a scrape.)
 
   // --- Upsert in batches of 50 ---
   // Conflict target is `dedup_key` (see the comment above it). REQUIRES a one-time
@@ -224,8 +319,8 @@ async function run() {
   // conflicting row's other fields (deadline, requirements, link) overwritten with
   // whatever was just freshly scraped, not silently skipped.
   let written = 0;
-  for (let i = 0; i < withKeys.length; i += 50) {
-    const batch = withKeys.slice(i, i + 50);
+  for (let i = 0; i < readyToWrite.length; i += 50) {
+    const batch = readyToWrite.slice(i, i + 50);
     const { error } = await supabase.from("opportunities").upsert(batch, { onConflict: "dedup_key" });
     if (error) {
       console.warn(`[SUBM1T] Upsert error (batch ${Math.floor(i / 50) + 1}):`, error.message);
