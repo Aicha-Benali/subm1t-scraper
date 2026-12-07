@@ -1,0 +1,60 @@
+{
+  "_comment": "Recurring annual programs re-checked live each run by lib/sources.js scrapeRecurringBank(). An entry is only scraped if apply_url is set AND fee_verified is true. fee_evidence records how fee status was established. Deadlines are never stored here: they are read from the live page each run, so a program whose page says its last deadline has passed is dropped until the next cycle is posted. Research date: December 2026.",
+  "programs": [
+    {
+      "source": "creative_capital",
+      "name": "Creative Capital Award",
+      "type": "grant",
+      "location": "United States",
+      "is_remote": true,
+      "tags": ["grant", "emerging"],
+      "apply_url": "https://creative-capital.org/award/award-application/",
+      "fee_verified": true,
+      "fee_evidence": "Creative Capital's 2027 Application Handbook calls Round I a free and open-call application.",
+      "cycle_note": "Annual. 2027 Open Call closed April 2, 2026; portal historically opens early March."
+    },
+    {
+      "source": "pollock_krasner",
+      "name": "Pollock-Krasner Foundation Grant",
+      "type": "grant",
+      "location": "United States",
+      "is_remote": true,
+      "tags": ["grant", "painting", "recurring"],
+      "apply_url": "https://pkf.org/apply/",
+      "fee_verified": true,
+      "fee_evidence": "No application fee listed on pkf.org/apply or its FAQ. Not stated in so many words, so confirm on the first live run.",
+      "cycle_note": "Rolling application with no deadline."
+    },
+    {
+      "source": "guggenheim",
+      "name": "Guggenheim Fellowship",
+      "type": "grant",
+      "location": "United States and Canada",
+      "is_remote": true,
+      "tags": ["grant", "established"],
+      "apply_url": "https://www.gf.org/program/how-to-apply",
+      "fee_verified": true,
+      "fee_evidence": "Two third-party summaries state there is no application fee; the gf.org pages retrieved did not state it either way. Applicants must be US or Canadian citizens or permanent residents.",
+      "cycle_note": "Annual. 2027 competition closed September 15, 2026."
+    },
+    {
+      "source": "gottlieb_foundation",
+      "name": "Adolph and Esther Gottlieb Foundation Individual Support Grant",
+      "type": "grant",
+      "location": "United States",
+      "is_remote": true,
+      "tags": ["grant", "painting"],
+      "apply_url": null,
+      "fee_verified": false,
+      "fee_evidence": "UNRESOLVED. A 2022 artist-resource list reported a $15 application fee; the foundation's own page could not be retrieved to confirm either way.",
+      "cycle_note": "Third-party listings put the next cycle at October 15, 2026 to January 15, 2027. Candidate page: https://www.gottliebfoundation.org/individual-support-grant-1 (unconfirmed). Set apply_url and fee_verified once the official fee statement is confirmed."
+    }
+  ],
+  "excluded": [
+    { "name": "MacDowell Artist Residency", "reason": "$30 application fee (Artist Communities Alliance listing, TransArtists). 'No residency fees' refers only to the stay." },
+    { "name": "Yaddo", "reason": "$30 application fee plus a $5-10 media upload fee. 'No fee to attend' refers only to the stay." },
+    { "name": "Skowhegan School of Painting and Sculpture", "reason": "Tiered application fee that Skowhegan states it cannot waive (skowheganart.org)." },
+    { "name": "Bemis Center Artist-in-Residence", "reason": "$40 non-refundable application fee (Artist Communities Alliance listing)." },
+    { "name": "Texas Commission on the Arts", "reason": "Grants go to organizations and require a SAM UEI plus matching funds; it is not an individual-artist open call." }
+  ]
+}
