@@ -23,8 +23,10 @@ const {
   todayISO,
   isFuzzyDuplicateTitle,
   normalizeUrlForDedup,
+  stats,
 } = require("./lib/validate");
 const { filterDeadLinks } = require("./lib/linkcheck");
+const { retryStats } = require("./lib/retry");
 
 // This project's actual audience/operator is US Central time, so the two
 // places below that need to pick a concrete "today" for a final, strict
@@ -50,6 +52,9 @@ const {
   scrapeArtRabbit,
   scrapeCallForCurators,
   scrapeTexasCommissionOnTheArts,
+  scrapeBurnawayGlasstire,
+  scrapeRecurringBank,
+  expectedSourceNames,
   SINGLE_PROGRAM_PAGES,
 } = require("./lib/sources");
 const { discoverViaAI, pickWeeklyQueries } = require("./lib/discover");
@@ -58,6 +63,68 @@ const supabase = createClient(process.env.SB_URL, process.env.SB_SERVICE_KEY);
 
 async function run() {
   console.log(`[SUBM1T] Starting scrape — ${new Date().toISOString()}`);
+
+  // Shared run counters, printed by summary() on EVERY exit path (including early returns).
+  const counts = { scraped: 0, strictDropped: 0, noDateRecurring: 0, upserted: 0 };
+
+  // Per-source tallies for the stages that happen in this file. The earlier stages (scraped /
+  // expired / invalid / passed) are tracked by filterValid() itself in lib/validate.js.
+  const tally = {};
+  const bump = (source, key, n = 1) => {
+    const k = source || "unknown";
+    tally[k] = tally[k] || { dupes: 0, dead: 0, late: 0, upserted: 0 };
+    tally[k][key] += n;
+  };
+  const threw = new Set(); // sources whose scraper threw instead of returning
+
+  const printSourceTable = () => {
+    const names = new Set([
+      ...expectedSourceNames(),
+      ...Object.keys(stats.bySource),
+      ...Object.keys(tally),
+      ...threw,
+    ]);
+    if (process.env.ANTHROPIC_API_KEY) names.add("ai_discovery");
+
+    const rows = [...names].sort().map((name) => {
+      const v = stats.bySource[name] || { scraped: 0, expired: 0, invalid: 0, passed: 0 };
+      const t = tally[name] || { dupes: 0, dead: 0, late: 0, upserted: 0 };
+      let status = "ok";
+      if (threw.has(name)) status = "FAILED (scraper threw)";
+      else if (v.scraped === 0) status = "NO RESULTS <- check parser/selectors";
+      else if (t.upserted === 0) status = "all dropped";
+      return { name, ...v, ...t, status };
+    });
+
+    const pad = (x, n) => String(x).padEnd(n);
+    const num = (x) => String(x).padStart(9);
+    console.log("[SUBM1T] Per-source breakdown");
+    console.log(
+      `  ${pad("SOURCE", 24)}${num("SCRAPED")}${num("EXPIRED")}${num("INVALID")}${num("DUPES")}${num("DEADLNK")}${num("LATE")}${num("UPSERT")}  STATUS`
+    );
+    for (const r of rows) {
+      console.log(
+        `  ${pad(r.name, 24)}${num(r.scraped)}${num(r.expired)}${num(r.invalid)}${num(r.dupes)}${num(r.dead)}${num(r.late)}${num(r.upserted)}  ${r.status}`
+      );
+    }
+    const bad = rows.filter((r) => r.status.startsWith("FAILED") || r.status.startsWith("NO RESULTS"));
+    if (bad.length > 0) {
+      console.log(`[ALERT] ${bad.length} source(s) returned nothing: ${bad.map((r) => r.name).join(", ")}`);
+    }
+    console.log(
+      "  Columns: SCRAPED=candidates the parser produced | EXPIRED=past deadline | INVALID=failed fee/link checks | DUPES=merged as duplicates | DEADLNK=404/410/timeout/closed page | LATE=expired at pre-insert check | UPSERT=written"
+    );
+  };
+
+  const summary = () => {
+    printSourceTable();
+    console.log(
+      `[RETRIES: ${retryStats.retries} attempted | ${retryStats.recovered} recovered | ${retryStats.gaveUp} gave up]`
+    );
+    console.log(
+      `[SUMMARY] [SCRAPED: ${Object.values(stats.bySource).reduce((n, v) => n + v.scraped, 0)} | EXPIRED_DROPPED: ${stats.expiredDropped + counts.strictDropped} | NO_DATE_RECURRING: ${counts.noDateRecurring} | UPSERTED: ${counts.upserted}]`
+    );
+  };
 
   // --- Database cleanup, FIRST thing every run (per spec) ---
   // Removes any row already in the table whose deadline is non-null and strictly
@@ -86,28 +153,33 @@ async function run() {
 
   // --- Tier 1a: structured/listing sources ---
   console.log("[SUBM1T] Tier 1: scraping structured sources...");
-  const structured = await Promise.allSettled([
-    scrapeSubmittable(fetch),
-    scrapeGrantsArt(fetch),
-    scrapeNYFASource(fetch),
-    scrapeResArtis(fetch),
-    scrapeAAC(fetch),
-    scrapeCaFE(fetch),
-    scrapeEFlux(fetch),
-    scrapeArtconnect(fetch),
-    scrapeTransArtists(fetch),
-    scrapeNYFAClassifieds(fetch),
-    scrapeArtRabbit(fetch),
-    scrapeCallForCurators(fetch),
-    scrapeTexasCommissionOnTheArts(fetch),
-  ]);
+  const structuredTasks = [
+    ["submittable", scrapeSubmittable],
+    ["only_for_artists", scrapeGrantsArt],
+    ["nyfa_source (disabled)", scrapeNYFASource],
+    ["res_artis", scrapeResArtis],
+    ["aca", scrapeAAC],
+    ["cafe", scrapeCaFE],
+    ["eflux (disabled)", scrapeEFlux],
+    ["artconnect", scrapeArtconnect],
+    ["trans_artists", scrapeTransArtists],
+    ["nyfa_classifieds", scrapeNYFAClassifieds],
+    ["art_rabbit", scrapeArtRabbit],
+    ["call_for_curators", scrapeCallForCurators],
+    ["texas_commission_arts", scrapeTexasCommissionOnTheArts],
+    ["burnaway_glasstire", scrapeBurnawayGlasstire],
+    ["recurring_bank", scrapeRecurringBank],
+  ];
+  const structured = await Promise.allSettled(structuredTasks.map(([, fn]) => fn(fetch)));
 
   structured.forEach((result, i) => {
+    const name = structuredTasks[i][0];
     if (result.status === "fulfilled") {
-      console.log(`  [source ${i + 1}] ${result.value.length} opportunities`);
+      console.log(`  [${name}] ${result.value.length} opportunities`);
       allResults.push(...result.value);
     } else {
-      console.warn(`  [source ${i + 1}] failed:`, result.reason?.message);
+      threw.add(name);
+      console.warn(`  [${name}] FAILED:`, result.reason?.message);
     }
   });
 
@@ -157,6 +229,7 @@ async function run() {
   // safe/idempotent to run over everything: anything already valid just passes straight
   // through, logged once, here, if it happens to have slipped past expiry since being
   // scraped earlier in this same run.
+  counts.scraped = allResults.length;
   console.log(`[SUBM1T] ${allResults.length} raw results before validation`);
   const valid = filterValid(allResults);
   console.log(`[SUBM1T] ${valid.length} pass validation (fee-free, deep link, future deadline)`);
@@ -198,10 +271,13 @@ async function run() {
     }
     clean.push(candidate);
   }
+  const cleanSet = new Set(clean);
+  valid.forEach((o) => { if (!cleanSet.has(o)) bump(o.source, "dupes"); });
   console.log(`[SUBM1T] ${clean.length} unique opportunities after within-run dedup (title + URL + fuzzy title)`);
 
   if (clean.length === 0) {
     console.log("[SUBM1T] Nothing to write. Done.");
+    summary();
     return;
   }
 
@@ -210,10 +286,13 @@ async function run() {
   // link twice just because two sources happened to find the same opportunity.
   console.log(`[SUBM1T] Checking ${clean.length} links for reachability (HEAD, 404/410/timeout = drop)...`);
   const alive = await filterDeadLinks(fetch, clean);
+  const aliveSet = new Set(alive);
+  clean.forEach((o) => { if (!aliveSet.has(o)) bump(o.source, "dead"); });
   console.log(`[SUBM1T] ${alive.length} links confirmed reachable (${clean.length - alive.length} discarded as broken)`);
 
   if (alive.length === 0) {
     console.log("[SUBM1T] Nothing to write after link check. Done.");
+    summary();
     return;
   }
 
@@ -263,6 +342,8 @@ async function run() {
     if (!o.deadline) return true; // rolling/unknown deadlines always pass
     const stillValid = o.deadline >= insertTimeToday;
     if (!stillValid) {
+      counts.strictDropped++;
+      bump(o.source, "late");
       console.log(
         `[SUBM1T] Skipping expired call: ${o.title} - Deadline: ${o.deadline} (strict pre-insert check, America/Chicago date ${insertTimeToday})`
       );
@@ -275,6 +356,7 @@ async function run() {
 
   if (readyToWrite.length === 0) {
     console.log("[SUBM1T] Nothing left to write after the strict pre-insert check. Done.");
+    summary();
     return;
   }
 
@@ -326,10 +408,16 @@ async function run() {
       console.warn(`[SUBM1T] Upsert error (batch ${Math.floor(i / 50) + 1}):`, error.message);
     } else {
       written += batch.length;
+      batch.forEach((o) => bump(o.source, "upserted"));
     }
   }
 
+  counts.noDateRecurring = readyToWrite.filter(
+    (o) => !o.deadline && (o.tags || []).includes("recurring")
+  ).length;
+  counts.upserted = written;
   console.log(`[SUBM1T] Done. ${written} rows written (inserted or refreshed).`);
+  summary();
 }
 
 run().catch((err) => {
